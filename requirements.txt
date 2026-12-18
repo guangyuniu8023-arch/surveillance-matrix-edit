@@ -2,5 +2,5 @@ numpy>=1.24
 opencv-python-headless>=4.8
 pillow>=10.0
 imageio-ffmpeg>=0.4.9
-# Optional accelerator (all 3 bundled ONNX models also run natively via OpenCV cv2.dnn):
+# Optional accelerator (all 4 bundled ONNX models also run natively via OpenCV cv2.dnn):
 # onnxruntime>=1.17

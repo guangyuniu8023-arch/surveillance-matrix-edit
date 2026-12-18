@@ -37,6 +37,7 @@ DEPTH_MODEL_URL = (
     "resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx"
 )
 DEPTH_MODEL_SHA256 = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+BUNDLED_DEPTH_FP16_SHA256 = "9fbdc0ba8a0eeef6642dac9f73dd613096572852f67c6363e39182e7f2230b22"
 
 # COCO classes prioritized for urban/portrait/pet surveillance
 PRIORITY_CLASSES = {
@@ -108,14 +109,21 @@ class FrameAnalysis:
 class _OnnxRunner:
     """Unified ONNX inference backend: uses onnxruntime if installed, else falls back natively to cv2.dnn!"""
 
-    def __init__(self, model_path: Path, threads: int = 4, allow_cv2_dnn: bool = True):
+    def __init__(
+        self,
+        model_source: Path | bytes,
+        threads: int = 4,
+        allow_cv2_dnn: bool = True,
+    ):
         self.backend: Optional[str] = None
         self.ort_sess = None
         self.in_name: str = ""
         self.out_names: List[str] = []
+        self.fixed_hw: Optional[Tuple[int, int]] = None
         self.cv_net = None
 
-        if not model_path.is_file():
+        is_bytes = isinstance(model_source, (bytes, bytearray, memoryview))
+        if not is_bytes and not Path(model_source).is_file():
             return
 
         if ort is not None:
@@ -123,9 +131,13 @@ class _OnnxRunner:
                 opts = ort.SessionOptions()
                 opts.log_severity_level = 3
                 opts.intra_op_num_threads = min(os.cpu_count() or 1, threads)
-                self.ort_sess = ort.InferenceSession(str(model_path), opts, providers=["CPUExecutionProvider"])
-                self.in_name = self.ort_sess.get_inputs()[0].name
+                src_arg = bytes(model_source) if is_bytes else str(model_source)
+                self.ort_sess = ort.InferenceSession(src_arg, opts, providers=["CPUExecutionProvider"])
+                inp = self.ort_sess.get_inputs()[0]
+                self.in_name = inp.name
                 self.out_names = [o.name for o in self.ort_sess.get_outputs()]
+                if len(inp.shape) == 4 and isinstance(inp.shape[2], int) and isinstance(inp.shape[3], int):
+                    self.fixed_hw = (int(inp.shape[2]), int(inp.shape[3]))
                 self.backend = "ort"
                 return
             except Exception:
@@ -133,7 +145,8 @@ class _OnnxRunner:
 
         if allow_cv2_dnn:
             try:
-                net = cv2.dnn.readNetFromONNX(str(model_path))
+                weights = np.frombuffer(model_source, dtype=np.uint8) if is_bytes else np.fromfile(Path(model_source), dtype=np.uint8)
+                net = cv2.dnn.readNetFromONNX(weights)
                 self.cv_net = net
                 self.out_names = list(net.getUnconnectedOutLayersNames())
                 self.backend = "cv2"
@@ -444,20 +457,45 @@ class U2NetSegmenter:
 
 
 class DepthEstimator:
-    """Monocular depth map via Depth Anything V2 Small ONNX (+ pure-CV heuristic fallback)."""
+    """Monocular depth map via bundled FP16 Depth Anything V2 Small ONNX (ORT or cv2.dnn) + volumetric fallback."""
 
     def __init__(self, allow_download: bool = False):
-        self.sess = None
-        self.in_name = "pixel_values"
+        self.runner: Optional[_OnnxRunner] = None
+        self.fixed_hw: Optional[Tuple[int, int]] = None
+        raw_bundled = self._load_bundled_shards()
+        if raw_bundled is not None:
+            self.runner = _OnnxRunner(raw_bundled, threads=6, allow_cv2_dnn=True)
+            if self.runner.available:
+                self.fixed_hw = self.runner.fixed_hw or (560, 420)
+                return
+
         path = self._locate_model(allow_download=allow_download)
         if path is not None:
-            self.sess = _make_ort_session(path, threads=6)
-            if self.sess is not None:
-                self.in_name = self.sess.get_inputs()[0].name
+            self.runner = _OnnxRunner(path, threads=6, allow_cv2_dnn=True)
+            if self.runner.available:
+                if self.runner.fixed_hw is not None:
+                    self.fixed_hw = self.runner.fixed_hw
+                elif path.stat().st_size < 65_000_000:
+                    # FP16-quantized model uses fixed (H=560, W=420) input
+                    self.fixed_hw = (560, 420)
+
+    @staticmethod
+    def _load_bundled_shards() -> Optional[bytes]:
+        """Reassemble bundled FP16 ONNX shards purely in memory (zero disk writes, works on read-only containers)."""
+        parts = sorted(ASSETS_DIR.glob("depth-anything-v2-small.onnx.part*"))
+        if not parts:
+            return None
+        try:
+            raw = b"".join(p.read_bytes() for p in parts)
+            if hashlib.sha256(raw).hexdigest() == BUNDLED_DEPTH_FP16_SHA256:
+                return raw
+        except Exception:
+            pass
+        return None
 
     @property
     def available(self) -> bool:
-        return self.sess is not None
+        return self.runner is not None and self.runner.available
 
     @staticmethod
     def _locate_model(allow_download: bool) -> Optional[Path]:
@@ -489,18 +527,28 @@ class DepthEstimator:
 
     def predict(self, rgb: np.ndarray, fg_mask: Optional[np.ndarray] = None) -> np.ndarray:
         h, w = rgb.shape[:2]
-        if self.sess is not None:
-            # Fast inference size divisible by 14 (Depth Anything V2 ViT patch=14)
-            target_w = 392
-            target_h = max(14, 14 * int(round((target_w / 14.0) * (h / float(w)))))
-            target_h = min(560, target_h)
-            small = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
-            pixels = (small - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
-            pred = self.sess.run(None, {self.in_name: pixels.transpose(2, 0, 1)[None]})[0].squeeze()
-            depth = cv2.resize(pred.astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
-            lo, hi = np.percentile(depth, [3, 98.5])
-            depth = np.clip((depth - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
-        else:
+        depth: Optional[np.ndarray] = None
+        if self.runner is not None and self.runner.available:
+            try:
+                if self.fixed_hw is not None:
+                    target_h, target_w = self.fixed_hw
+                else:
+                    # Fast inference size divisible by 14 (Depth Anything V2 ViT patch=14)
+                    target_w = 392
+                    target_h = max(14, 14 * int(round((target_w / 14.0) * (h / float(w)))))
+                    target_h = min(560, target_h)
+                small = cv2.resize(rgb, (target_w, target_h), interpolation=cv2.INTER_AREA).astype(np.float32) / 255.0
+                pixels = (small - np.array([0.485, 0.456, 0.406], dtype=np.float32)) / np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                outs = self.runner.run(pixels.transpose(2, 0, 1)[None])
+                if outs:
+                    pred = outs[0].squeeze().astype(np.float32)
+                    if pred.ndim == 2 and np.isfinite(pred).all():
+                        d_full = cv2.resize(pred, (w, h), interpolation=cv2.INTER_CUBIC)
+                        lo, hi = np.percentile(d_full, [3, 98.5])
+                        depth = np.clip((d_full - lo) / max(hi - lo, 1e-6), 0.0, 1.0)
+            except Exception:
+                depth = None
+        if depth is None:
             depth = self._fallback_depth(rgb, fg_mask)
 
         # Cinematic reference styling: crush far sky/buildings to deep black, keep near ground & figures luminous mist

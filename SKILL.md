@@ -33,7 +33,7 @@ description: 将抖音爆款「当我生活在无人在意我的一座城 / REPR
    - **图片输入**：默认输出完整原声时长 **~20.4 秒**（`assets/reference.m4a` + 同步 16 句原片双语歌词）；若只需短版预览，可显式传 `--duration 9.12`。
    - **视频输入**：默认时长规则为 **`min(原视频时长, ~20.4s)`**——原视频**不足 20s** 时严格以用户原视频长度为准（不强行循环拉长，原声自动平滑淡出）；原视频**超过 20s** 时默认自动裁切至 **~20.4s** 贴合原版配乐。如需保留用户视频原声传 `--audio original`；混音传 `--audio mix --bgm-volume 0.75`；静音传 `--audio mute`。
 4. **单命令本地离线渲染（跨平台 Windows / Linux / macOS 通用）**：
-   本 Skill 随包自带 3 个 Apache-2.0 轻量视觉模型（NanoDet-Plus 目标检测 + PP-HumanSeg V2 人像精抠 + U2NetP 通用前景分割）、编舞表、原声配乐与同步歌词（约 14.4 MB）。**全部 3 个 ONNX 模型均支持 OpenCV `cv2.dnn` 原生直接推理，即使端内/容器环境未安装 `onnxruntime`、未安装 `scipy` 且无 GPU / 无外网，也只需 `numpy + opencv-python-headless + pillow + ffmpeg` 即可全效果满血离线出片**（无需下载 99 MB 景深大模型，无模型时亦内置 3D 浮雕景深算法）。
+   本 Skill 随包自带 4 个 Apache-2.0 轻量视觉模型（NanoDet-Plus 目标检测 + PP-HumanSeg V2 人像精抠 + U2NetP 通用前景分割 + **FP16 量化版 Depth Anything V2 Small 单目景深**）、编舞表、原声配乐与同步歌词（约 62 MB，单文件均 ≤ 10 MB 以兼容所有平台快速同步）。**全部 4 个 ONNX 模型均支持 OpenCV `cv2.dnn` 原生直接推理，即使端内/容器环境未安装 `onnxruntime`、未安装 `scipy` 且无 GPU / 无外网，也只需 `numpy + opencv-python-headless + pillow + ffmpeg` 即可全效果满血离线出片**（真正的 3D 景深迷雾 + 2.5D 视差 + 人像/萌宠精抠一步到位）。
    （在当前本地 Windows 开发工作区也可用 `.\.venv-3d\Scripts\python.exe` 运行。）
 
 ```text
@@ -73,7 +73,7 @@ python .agents/skills/surveillance-matrix-edit/scripts/render.py --input "photo.
 | `--density` | `1.0` | 监控追踪框与拓扑节点密度倍率（`0.4~2.0`） |
 | `--tag-text` | `REPROGRAM` | 追踪框顶部黑底故障标签基础文本 |
 | `--intensity` | `full` | 闪切强度：`full`（100% 复刻原片黑场高频闪切）或 `soft`（更柔和的暗场过渡） |
-| `--detector` | `auto` | 视觉检测引擎：`auto`（内置 NanoDet + PP-HumanSeg V2 + U2NetP，优先 `onnxruntime`、无 `onnxruntime` 时自动无缝使用 OpenCV `cv2.dnn` 推理）或 `cv`（纯传统 OpenCV 算法） |
+| `--detector` | `auto` | 视觉检测引擎：`auto`（内置 NanoDet + PP-HumanSeg V2 + U2NetP + FP16 Depth Anything V2 Small，优先 `onnxruntime`、无 `onnxruntime` 时自动无缝使用 OpenCV `cv2.dnn` 推理）或 `cv`（纯传统 OpenCV 算法） |
 | `--hero-box` | 空 | 可选手动锁定核心主体归一化坐标 `x1,y1,x2,y2`（如 `0.38,0.32,0.62,0.72`） |
 | `--audio` | `reference` | 音频模式：`reference`（原版 BGM）、`original`（原视频声音）、`mix`（混音）、`mute`（静音） |
 | `--soundtrack` | 空 | 自定义外部音频或视频作为配乐 |
@@ -103,4 +103,5 @@ python .agents/skills/surveillance-matrix-edit/scripts/render.py --input "photo.
 - `assets/reference_lyrics.json`：从参考视频逐帧精确提取的 16 句原版中英双语同步歌词时间轴（0.40s–20.43s）。
 - `assets/nanodet.onnx`（Apache-2.0，3.8 MB）：OpenCV Model Zoo NanoDet-Plus 80 类轻量目标检测模型（`onnxruntime` / `cv2.dnn` 双引擎原生推理）。
 - `assets/pphumanseg.onnx`（Apache-2.0，6.1 MB）：OpenCV Model Zoo PP-HumanSeg V2 轻量人像分割模型（专门解决暗场夜景人像不丢黑衣/黑发/五官的问题，`onnxruntime` / `cv2.dnn` 双引擎原生推理）。
-- `assets/u2netp.onnx`（Apache-2.0，4.5 MB）：轻量显著性前景分割模型（萌宠/静物/多目标通用抠像，`onnxruntime` / `cv2.dnn` 双引擎原生推理，并支持与本地可选 `depth-anything-v2-small.onnx` 或内置 3D 浮雕景深无缝协同）。
+- `assets/u2netp.onnx`（Apache-2.0，4.5 MB）：轻量显著性前景分割模型（萌宠/静物/多目标通用抠像，`onnxruntime` / `cv2.dnn` 双引擎原生推理）。
+- `assets/depth-anything-v2-small.onnx.part0~4`（Apache-2.0，共 47.2 MB FP16 量化版，按 10 MB 分片存储、运行时纯内存零写入拼装并校验 SHA-256）：单目景深估计模型（`onnxruntime` / `cv2.dnn` 双引擎原生推理，单张静图仅 ~190ms，为街拍建筑、人像与 2.5D 运镜提供真实单目深度图）。

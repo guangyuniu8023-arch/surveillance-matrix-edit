@@ -755,9 +755,10 @@ def main() -> int:
                             beat_pulse=beat_pulse,
                         )
                     else:
+                        depth_stride = 3 if (analyzer.depth_est and analyzer.depth_est.runner and analyzer.depth_est.runner.backend == "cv2") else 2
                         need_depth = (
                             (last_analysis is None)
-                            or ((mode in MODES_NEEDING_DEPTH) and ((frames_written - last_depth_frame >= 2) or last_analysis.depth_map is None))
+                            or ((mode in MODES_NEEDING_DEPTH) and ((frames_written - last_depth_frame >= depth_stride) or last_analysis.depth_map is None))
                         )
                         need_masks = mode in MODES_NEEDING_MASKS
                         need_flow = mode == "INK_SMEAR_BW"
@@ -853,6 +854,7 @@ def main() -> int:
             "pphumanseg": bool(analyzer.human_seg and analyzer.human_seg.available),
             "u2netp": bool(analyzer.u2net and analyzer.u2net.available),
             "depth_anything_v2": bool(analyzer.depth_est and analyzer.depth_est.available),
+            "depth_backend": analyzer.depth_est.runner.backend if (analyzer.depth_est and analyzer.depth_est.available and analyzer.depth_est.runner) else None,
             "targets_tracked": len(sample_targets),
             "real_detections": sum(1 for t in sample_targets if t.kind == "real"),
             "hero_count": sum(1 for t in sample_targets if t.is_hero),

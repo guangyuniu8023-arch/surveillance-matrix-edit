@@ -8,17 +8,17 @@
 - **图片 & 视频双输入自适应**：
   - **图片输入（默认 ~20.4s + 动态运镜转场）**：自动校正 EXIF 旋转，默认开启深度双峰抠像 + 多尺度监控焦点分解 + 动态运镜转场（透视拉远、2.5D 景深视差、副歌特写切镜、卡片瀑布弹出、RGB 色散冲击与扫描线撕裂转场），让单张静图也能动感跑满完整 20.4s 原声与同步歌词。
   - **视频输入（不足 20s 按原时长 / 超 20s 自动裁切至 ~20.4s）**：自动校正视频旋转、支持静态镜头背景差分 + NanoDet 跨帧目标追踪 + Farneback 光流炭黑残影。
-- **零 GenAI、全本地 CPU 极速渲染、极简容器依赖**：无需调用任何云端生图/生视频 API；随包内置的 **NanoDet-Plus + PP-HumanSeg V2 + U2NetP** 三个 ONNX 模型均支持 **OpenCV `cv2.dnn` 原生直推**，即使端内/云端容器**未安装 `onnxruntime` 和 `scipy`**、无 GPU 且无外网，仅凭 `numpy + opencv-python-headless + pillow + ffmpeg` 即可满血复刻全部 11 重视觉特效。
+- **零 GenAI、全本地 CPU 极速渲染、极简容器依赖**：无需调用任何云端生图/生视频 API；随包内置的 **NanoDet-Plus + PP-HumanSeg V2 + U2NetP + FP16 量化版 Depth Anything V2 Small** 四个 ONNX 模型均支持 **OpenCV `cv2.dnn` 原生直推**，即使端内/云端容器**未安装 `onnxruntime` 和 `scipy`**、无 GPU 且无外网，仅凭 `numpy + opencv-python-headless + pillow + ffmpeg` 即可满血复刻全部 11 重视觉特效与真实单目景深。
 
 ## 目录结构
 - [`SKILL.md`](./SKILL.md) — Agent 完整执行说明与参数规范
 - [`scripts/render.py`](./scripts/render.py) — 主 CLI 渲染、音画封装与 9 宫格质检脚本
-- [`scripts/vision.py`](./scripts/vision.py) — 本地视觉分析（NanoDet + PP-HumanSeg V2 + U2NetP + `cv2.dnn`/`onnxruntime` 双引擎 + 3D 浮雕景深 / 可选 Depth Anything V2 + 多目标追踪）
+- [`scripts/vision.py`](./scripts/vision.py) — 本地视觉分析（NanoDet + PP-HumanSeg V2 + U2NetP + FP16 Depth Anything V2 Small + `cv2.dnn`/`onnxruntime` 双引擎 + 多目标追踪）
 - [`scripts/effects.py`](./scripts/effects.py) — 11 重纯代码程序化特效渲染引擎
 - [`assets/choreography.json`](./assets/choreography.json) — 240 帧节拍视觉模式编排表
 - [`assets/reference.m4a`](./assets/reference.m4a) — 20.43 秒无损提取 AAC 原版配乐
 - [`assets/reference_lyrics.json`](./assets/reference_lyrics.json) — 16 句原片逐帧同步中英双语歌词时间轴（支持 `--lyrics auto|reference|off`）
-- [`assets/nanodet.onnx`](./assets/nanodet.onnx)、[`assets/pphumanseg.onnx`](./assets/pphumanseg.onnx) & [`assets/u2netp.onnx`](./assets/u2netp.onnx) — Apache-2.0 轻量本地视觉模型（全部支持 OpenCV `cv2.dnn` 零 `onnxruntime` 直推）
+- [`assets/nanodet.onnx`](./assets/nanodet.onnx)、[`assets/pphumanseg.onnx`](./assets/pphumanseg.onnx)、[`assets/u2netp.onnx`](./assets/u2netp.onnx) & `assets/depth-anything-v2-small.onnx.part0~4` — Apache-2.0 轻量本地视觉与 FP16 量化单目景深模型（单文件 ≤ 10 MB，运行时纯内存拼装并校验 SHA-256，全部支持 OpenCV `cv2.dnn` 零 `onnxruntime` 直推）
 - [`requirements.txt`](./requirements.txt) — Python 依赖
 
 ## 快速运行
