@@ -849,6 +849,8 @@ def main() -> int:
         "render_sec": round(elapsed, 2),
         "vision_engines": {
             "nanodet": bool(analyzer.nanodet and analyzer.nanodet.available),
+            "nanodet_backend": analyzer.nanodet.runner.backend if (analyzer.nanodet and analyzer.nanodet.available) else None,
+            "pphumanseg": bool(analyzer.human_seg and analyzer.human_seg.available),
             "u2netp": bool(analyzer.u2net and analyzer.u2net.available),
             "depth_anything_v2": bool(analyzer.depth_est and analyzer.depth_est.available),
             "targets_tracked": len(sample_targets),

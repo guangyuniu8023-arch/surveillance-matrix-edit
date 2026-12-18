@@ -105,6 +105,58 @@ class FrameAnalysis:
     motion_mask: Optional[np.ndarray] = None
 
 
+class _OnnxRunner:
+    """Unified ONNX inference backend: uses onnxruntime if installed, else falls back natively to cv2.dnn!"""
+
+    def __init__(self, model_path: Path, threads: int = 4, allow_cv2_dnn: bool = True):
+        self.backend: Optional[str] = None
+        self.ort_sess = None
+        self.in_name: str = ""
+        self.out_names: List[str] = []
+        self.cv_net = None
+
+        if not model_path.is_file():
+            return
+
+        if ort is not None:
+            try:
+                opts = ort.SessionOptions()
+                opts.log_severity_level = 3
+                opts.intra_op_num_threads = min(os.cpu_count() or 1, threads)
+                self.ort_sess = ort.InferenceSession(str(model_path), opts, providers=["CPUExecutionProvider"])
+                self.in_name = self.ort_sess.get_inputs()[0].name
+                self.out_names = [o.name for o in self.ort_sess.get_outputs()]
+                self.backend = "ort"
+                return
+            except Exception:
+                self.ort_sess = None
+
+        if allow_cv2_dnn:
+            try:
+                net = cv2.dnn.readNetFromONNX(str(model_path))
+                self.cv_net = net
+                self.out_names = list(net.getUnconnectedOutLayersNames())
+                self.backend = "cv2"
+            except Exception:
+                self.cv_net = None
+
+    @property
+    def available(self) -> bool:
+        return self.backend is not None
+
+    def run(self, tensor: np.ndarray) -> List[np.ndarray]:
+        arr = np.ascontiguousarray(tensor, dtype=np.float32)
+        if self.backend == "ort" and self.ort_sess is not None:
+            return list(self.ort_sess.run(self.out_names, {self.in_name: arr}))
+        if self.backend == "cv2" and self.cv_net is not None:
+            self.cv_net.setInput(arr)
+            if len(self.out_names) > 1:
+                outs = self.cv_net.forward(self.out_names)
+                return list(outs) if isinstance(outs, (list, tuple)) else [outs]
+            return [self.cv_net.forward()]
+        return []
+
+
 def _make_ort_session(model_path: Path, threads: int = 4):
     if ort is None or not model_path.is_file():
         return None
@@ -142,21 +194,19 @@ def _guided_refine(rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 class NanoDetDetector:
-    """Fast CPU 80-class COCO detector using NanoDet-Plus ONNX (3.8 MB)."""
+    """Fast CPU 80-class COCO detector using NanoDet-Plus ONNX (3.8 MB, works with ORT OR pure cv2.dnn!)."""
 
     def __init__(self, model_path: Optional[Path] = None):
         path = model_path or (ASSETS_DIR / "nanodet.onnx")
-        self.sess = _make_ort_session(path, threads=4)
-        self.in_name = self.sess.get_inputs()[0].name if self.sess is not None else ""
-        self.out_names = [o.name for o in self.sess.get_outputs()] if self.sess is not None else []
+        self.runner = _OnnxRunner(path, threads=4, allow_cv2_dnn=True)
         self._reg_bins = np.arange(8, dtype=np.float32)
 
     @property
     def available(self) -> bool:
-        return self.sess is not None
+        return self.runner.available
 
     def _run_raw(self, bgr: np.ndarray, score_thresh: float = 0.24) -> List[Tuple[float, float, float, float, float, int]]:
-        if self.sess is None:
+        if not self.runner.available:
             return []
         h, w = bgr.shape[:2]
         scale = min(416.0 / w, 416.0 / h)
@@ -167,18 +217,27 @@ class NanoDetDetector:
         mean = np.array([103.53, 116.28, 123.675], dtype=np.float32)
         std = np.array([57.375, 57.12, 58.395], dtype=np.float32)
         inp = ((pad - mean) / std).transpose(2, 0, 1)[None]
-        outs = self.sess.run(self.out_names, {self.in_name: inp})
-        cls_outs = outs[:3]
-        reg_outs = outs[3:]
+        outs = self.runner.run(inp)
+        # Match cls (80ch) and reg (32ch) heads robustly by shape (independent of ORT vs cv2.dnn output order)
+        cls_by_n: Dict[int, np.ndarray] = {}
+        reg_by_n: Dict[int, np.ndarray] = {}
+        for o in outs:
+            if o.ndim == 3 and o.shape[2] == 80:
+                cls_by_n[int(o.shape[1])] = o
+            elif o.ndim == 3 and o.shape[2] == 32:
+                reg_by_n[int(o.shape[1])] = o
         strides = (8, 16, 32)
+        expected_n = (2704, 676, 169)
         boxes: List[List[float]] = []
         scores: List[float] = []
         cids: List[int] = []
-        for cls_pred, reg_pred, stride in zip(cls_outs, reg_outs, strides):
-            cls_p = cls_pred[0]
+        for n_cells, stride in zip(expected_n, strides):
+            if n_cells not in cls_by_n or n_cells not in reg_by_n:
+                continue
+            cls_p = cls_by_n[n_cells][0]
             if cls_p.max() > 1.0 or cls_p.min() < 0.0:
                 cls_p = 1.0 / (1.0 + np.exp(-np.clip(cls_p, -20.0, 20.0)))
-            reg_p = reg_pred[0]
+            reg_p = reg_by_n[n_cells][0]
             max_scores = cls_p.max(axis=1)
             max_cids = cls_p.argmax(axis=1)
             keep = np.where(max_scores >= score_thresh)[0]
@@ -212,7 +271,7 @@ class NanoDetDetector:
         return res
 
     def detect(self, rgb: np.ndarray, score_thresh: float = 0.24) -> List[Tuple[float, float, float, float, float, int]]:
-        if self.sess is None:
+        if not self.runner.available:
             return []
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         dets = self._run_raw(bgr, score_thresh=score_thresh)
@@ -226,7 +285,6 @@ class NanoDetDetector:
                 continue
             if area_frac < 0.00055:
                 continue
-            # Slightly prioritize persons/pets/vehicles over noisy background clutter
             boost = PRIORITY_CLASSES.get(cid, 0.78)
             adj_sc = sc * boost
             if adj_sc >= score_thresh * 0.92:
@@ -234,22 +292,56 @@ class NanoDetDetector:
         return filtered
 
 
-class U2NetSegmenter:
-    """Fast CPU salient foreground matte using U2-Net-P ONNX (4.5 MB)."""
+class PPHumanSegmenter:
+    """Studio-clean human portrait/body matte using Apache-2.0 PP-HumanSeg V2 (6.1 MB, works with ORT OR pure cv2.dnn!)."""
 
     def __init__(self, model_path: Optional[Path] = None):
-        path = model_path or (ASSETS_DIR / "u2netp.onnx")
-        self.sess = _make_ort_session(path, threads=4)
-        self.in_name = self.sess.get_inputs()[0].name if self.sess is not None else ""
-        self.out_name = self.sess.get_outputs()[0].name if self.sess is not None else ""
+        path = model_path or (ASSETS_DIR / "pphumanseg.onnx")
+        self.runner = _OnnxRunner(path, threads=4, allow_cv2_dnn=True)
 
     @property
     def available(self) -> bool:
-        return self.sess is not None
+        return self.runner.available
 
     def predict(self, rgb: np.ndarray, refine: bool = True) -> np.ndarray:
         h, w = rgb.shape[:2]
-        if self.sess is None:
+        if not self.runner.available:
+            return np.zeros((h, w), dtype=np.float32)
+        small = cv2.resize(rgb, (192, 192), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
+        inp = ((small - 0.5) / 0.5).transpose(2, 0, 1)[None]
+        outs = self.runner.run(inp)
+        if not outs:
+            return np.zeros((h, w), dtype=np.float32)
+        out = outs[0][0]  # (2, 192, 192)
+        if out.min() >= -0.02 and out.max() <= 1.02:
+            prob = out[1]
+        else:
+            logits = out - out.max(axis=0, keepdims=True)
+            ex = np.exp(logits)
+            prob = ex[1] / np.maximum(ex.sum(axis=0), 1e-6)
+        mask = cv2.resize(prob.astype(np.float32), (w, h), interpolation=cv2.INTER_CUBIC)
+        mask = np.clip(mask, 0.0, 1.0)
+        if refine:
+            mask = _guided_refine(rgb, mask)
+        # Crisp studio alpha curve to eliminate outer dark-bg halo while keeping soft hair edge
+        mask = np.clip((mask - 0.24) / 0.54, 0.0, 1.0).astype(np.float32)
+        return mask
+
+
+class U2NetSegmenter:
+    """Fast CPU salient foreground matte using U2-Net-P ONNX (4.5 MB, works with ORT OR pure cv2.dnn!)."""
+
+    def __init__(self, model_path: Optional[Path] = None):
+        path = model_path or (ASSETS_DIR / "u2netp.onnx")
+        self.runner = _OnnxRunner(path, threads=4, allow_cv2_dnn=True)
+
+    @property
+    def available(self) -> bool:
+        return self.runner.available
+
+    def predict(self, rgb: np.ndarray, refine: bool = True) -> np.ndarray:
+        h, w = rgb.shape[:2]
+        if not self.runner.available:
             return self._fallback_saliency(rgb)
         scale = 320.0 / float(max(w, h))
         sw, sh = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
@@ -261,7 +353,10 @@ class U2NetSegmenter:
         reduced -= np.array([0.485, 0.456, 0.406], dtype=np.float32)
         reduced /= np.array([0.229, 0.224, 0.225], dtype=np.float32)
         tensor = reduced.transpose(2, 0, 1)[None]
-        raw = self.sess.run([self.out_name], {self.in_name: tensor})[0][0, 0]
+        outs = self.runner.run(tensor)
+        if not outs:
+            return self._fallback_saliency(rgb)
+        raw = outs[0][0, 0]
         raw = raw[top : top + sh, left : left + sw]
         lo, hi = float(raw.min()), float(raw.max())
         if hi - lo < 1e-4:
@@ -328,7 +423,24 @@ class U2NetSegmenter:
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         center_prior = np.exp(-(((xx / w - 0.5) / 0.42) ** 2 + ((yy / h - 0.5) / 0.45) ** 2))
         sal = cv2.GaussianBlur(sal * (0.45 + 0.55 * center_prior), (0, 0), max(3.0, min(w, h) * 0.008))
-        return np.clip((sal - 0.22) / 0.58, 0.0, 1.0).astype(np.float32)
+        sal = np.clip((sal - 0.22) / 0.58, 0.0, 1.0)
+        # Fill enclosed interior holes (prevents dark eyes/pupils from punching white holes!)
+        bw = (sal > 0.35).astype(np.uint8)
+        ff = bw.copy()
+        m_ff = np.zeros((h + 2, w + 2), np.uint8)
+        for x in range(0, w, 2):
+            if ff[0, x] == 0:
+                cv2.floodFill(ff, m_ff, (x, 0), 2)
+            if ff[h - 1, x] == 0:
+                cv2.floodFill(ff, m_ff, (x, h - 1), 2)
+        for y in range(0, h, 2):
+            if ff[y, 0] == 0:
+                cv2.floodFill(ff, m_ff, (0, y), 2)
+            if ff[y, w - 1] == 0:
+                cv2.floodFill(ff, m_ff, (w - 1, y), 2)
+        filled = (ff != 2).astype(np.float32)
+        filled = cv2.GaussianBlur(filled, (5, 5), 0)
+        return np.maximum(sal, filled * 0.95).astype(np.float32)
 
 
 class DepthEstimator:
@@ -401,18 +513,26 @@ class DepthEstimator:
 
     @staticmethod
     def _fallback_depth(rgb: np.ndarray, fg_mask: Optional[np.ndarray]) -> np.ndarray:
+        """Volumetric 3D-relief depth fallback when Depth Anything V2 ONNX is not cached."""
         h, w = rgb.shape[:2]
         yy = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None]
-        base = np.broadcast_to(np.power(yy, 1.65), (h, w)).copy()
+        # Subtle dark-to-mist atmospheric ground plane (far sky pitch black, near bottom gentle silver mist)
+        bg_depth = np.broadcast_to(np.power(np.clip((yy - 0.22) / 0.78, 0.0, 1.0), 1.85) * 0.42, (h, w)).copy()
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-        # High vertical dark structures (buildings/sky) stay dark near top
-        sky_suppress = np.clip((yy - 0.18) / 0.45, 0.0, 1.0)
-        base *= sky_suppress
-        if fg_mask is not None and fg_mask.shape == (h, w):
-            base = np.maximum(base, fg_mask * (0.35 + 0.55 * yy))
-        base = cv2.GaussianBlur(base, (0, 0), sigmaX=max(4.0, min(w, h) * 0.014))
-        lo, hi = np.percentile(base, [2, 98])
-        return np.clip((base - lo) / max(hi - lo, 1e-5), 0.0, 1.0)
+        bg_struct = cv2.GaussianBlur(gray, (0, 0), sigmaX=max(8.0, min(w, h) * 0.022)) * 0.14 * np.clip((yy - 0.12) / 0.4, 0.0, 1.0)
+        base = bg_depth + bg_struct
+
+        if fg_mask is not None and fg_mask.shape == (h, w) and float((fg_mask > 0.35).mean()) > 0.015:
+            # Sculpt foreground silhouette with smooth 3D interior distance-transform relief shading!
+            fg_bin = (fg_mask > 0.38).astype(np.uint8)
+            dist = cv2.distanceTransform(fg_bin, cv2.DIST_L2, 5)
+            d_max = max(1.0, float(np.percentile(dist[fg_bin > 0], 96))) if (fg_bin > 0).any() else 1.0
+            relief = np.sqrt(np.clip(dist / d_max, 0.0, 1.0))
+            fg_depth = fg_mask * (0.56 + 0.26 * relief + 0.14 * yy)
+            base = np.maximum(base, fg_depth)
+
+        base = cv2.GaussianBlur(base, (0, 0), sigmaX=max(2.5, min(w, h) * 0.0055))
+        return np.clip(base, 0.0, 1.0).astype(np.float32)
 
 
 def _detect_cv_fallback(rgb: np.ndarray, fg_mask: Optional[np.ndarray] = None) -> List[Tuple[float, float, float, float, float, int]]:
@@ -504,6 +624,7 @@ def _generate_enriched_targets(
                     (0.22, 0.56, 0.72, 0.96, 0.74),  # lower stance
                 ]
             is_person_hero = any(t.class_id == 0 for t in heroes)
+            has_fg = float(fg_mask.max()) > 0.05
             for idx_s, (sx1, sy1, sx2, sy2, sc) in enumerate(sub_specs):
                 if len(out) >= target_min + 2:
                     break
@@ -512,7 +633,7 @@ def _generate_enriched_targets(
                 bx2 = min(float(w), hx1 + hw * sx2)
                 by2 = min(float(h), hy1 + hh * sy2)
                 ix1, iy1, ix2, iy2 = int(bx1), int(by1), max(int(bx1) + 2, int(bx2)), max(int(by1) + 2, int(by2))
-                if not (is_person_hero and idx_s == 0) and fg_mask[iy1:iy2, ix1:ix2].mean() < 0.16:
+                if has_fg and not (is_person_hero and idx_s == 0) and fg_mask[iy1:iy2, ix1:ix2].mean() < 0.16:
                     continue
                 cand = (bx1, by1, bx2, by2)
                 if all(_box_iou(cand, (t.x1, t.y1, t.x2, t.y2)) < 0.38 for t in out if t.kind != "real"):
@@ -674,6 +795,7 @@ class SceneAnalyzer:
 
         use_onnx = detector_mode != "cv"
         self.nanodet = NanoDetDetector() if use_onnx else None
+        self.human_seg = PPHumanSegmenter() if use_onnx else None
         self.u2net = U2NetSegmenter() if use_onnx else None
         self.depth_est = DepthEstimator(allow_download=allow_depth_download) if use_onnx else None
 
@@ -683,6 +805,7 @@ class SceneAnalyzer:
         self._bg_median: Optional[np.ndarray] = None
         self._hero_track_ids: List[int] = []
         self._cached_depth: Optional[np.ndarray] = None
+        self._cached_fg: Optional[np.ndarray] = None
 
     def set_background_median(self, bg_rgb: Optional[np.ndarray]) -> None:
         if bg_rgb is not None:
@@ -702,9 +825,10 @@ class SceneAnalyzer:
         n_cc, _, stats, _ = cv2.connectedComponentsWithStats(bw)
         dets = []
         min_area = w * h * 0.0009
-        max_area = w * h * 0.14
+        max_area = w * h * 0.12
+        max_box_area = w * h * 0.14
         for i in range(1, n_cc):
-            area = stats[i, cv2.CC_STAT_AREA]
+            area = float(stats[i, cv2.CC_STAT_AREA])
             if area < min_area or area > max_area:
                 continue
             x = float(stats[i, cv2.CC_STAT_LEFT])
@@ -713,7 +837,10 @@ class SceneAnalyzer:
             bh_i = float(stats[i, cv2.CC_STAT_HEIGHT])
             if bh_i < 18 or bw_i < 10:
                 continue
-            dets.append((x, y, x + bw_i, y + bh_i, 0.52, 0))
+            box_area = bw_i * bh_i
+            if box_area > max_box_area or (area / max(1.0, box_area)) < 0.22:
+                continue
+            dets.append((x, y, x + bw_i, y + bh_i, 0.42, -1))
         return dets, motion_mask
 
     def _pick_heroes(self, targets: List[Target], fw: int, fh: int) -> List[Target]:
@@ -804,26 +931,49 @@ class SceneAnalyzer:
             flow_uv = cv2.resize(fl, (w, h), interpolation=cv2.INTER_LINEAR) * (w / float(sw))
         self._prev_gray = gray
 
-        # 2. Full-frame foreground matte (when needed)
-        full_fg: Optional[np.ndarray] = None
-        if need_masks:
-            if self.u2net is not None and self.u2net.available:
-                full_fg = self.u2net.predict(rgb, refine=True)
-            else:
-                full_fg = U2NetSegmenter._fallback_saliency(rgb)
-
-        # 3. Object / person detection (NanoDet + optional motion blobs + CV fallback)
+        # 2. Object / person detection FIRST (NanoDet works in both ORT and pure cv2.dnn!)
         raw_dets: List[Tuple[float, float, float, float, float, int]] = []
         if self.nanodet is not None and self.nanodet.available:
             raw_dets = self.nanodet.detect(rgb, score_thresh=0.23)
-        else:
+
+        # 3. Full-frame foreground matte (PP-HumanSeg for portraits/humans -> 6.6ms studio-clean; U2NetP for pets/objects!)
+        full_fg: Optional[np.ndarray] = None
+        human_fg: Optional[np.ndarray] = None
+        want_fg = need_masks or (need_depth and not (self.depth_est is not None and self.depth_est.available)) or (not raw_dets)
+        if want_fg:
+            has_prominent_person = any(
+                (d[5] == 0) and (((d[2] - d[0]) * (d[3] - d[1])) / float(w * h) >= 0.08) for d in raw_dets
+            )
+            if self.human_seg is not None and self.human_seg.available and (has_prominent_person or not raw_dets):
+                hm = self.human_seg.predict(rgb, refine=True)
+                hm_frac = float((hm > 0.35).mean())
+                if 0.035 < hm_frac < 0.86:
+                    human_fg = hm
+                    full_fg = hm
+            if full_fg is None:
+                if self.u2net is not None and self.u2net.available:
+                    full_fg = self.u2net.predict(rgb, refine=True)
+                else:
+                    full_fg = U2NetSegmenter._fallback_saliency(rgb)
+            if full_fg is not None:
+                self._cached_fg = full_fg
+
+        if not raw_dets and not (self.nanodet is not None and self.nanodet.available):
             raw_dets = _detect_cv_fallback(rgb, full_fg)
 
-        motion_dets, motion_mask = self._detect_motion_boxes(gray)
-        if motion_dets:
-            for md in motion_dets:
-                if all(_box_iou(md[:4], rd[:4]) < 0.35 for rd in raw_dets):
-                    raw_dets.append(md)
+        # Only run static-camera background-diff motion boxes on wide-angle surveillance/crowd scenes
+        # (never on close-up portrait/pet videos where head/body movement creates thin edge slivers!)
+        has_closeup_subject = (human_fg is not None) or any(
+            ((d[2] - d[0]) * (d[3] - d[1])) / float(w * h) >= 0.12 for d in raw_dets
+        )
+        if has_closeup_subject:
+            motion_dets, motion_mask = [], None
+        else:
+            motion_dets, motion_mask = self._detect_motion_boxes(gray)
+            if motion_dets:
+                for md in motion_dets:
+                    if all(_box_iou(md[:4], rd[:4]) < 0.35 for rd in raw_dets):
+                        raw_dets.append(md)
 
         # Sort & cap raw detections by confidence & density
         max_real = max(8, int(round(28 * self.density)))
@@ -875,7 +1025,23 @@ class SceneAnalyzer:
         hero_targets = self._pick_heroes(targets, w, h) if strong_real_before else []
 
         # 7. Adaptive surveillance enrichment if scene has few real discrete objects (e.g., portrait, pet, landscape)
-        fg_for_enrich = depth_fg_matte if depth_fg_matte is not None else (full_fg if full_fg is not None else np.zeros((h, w), dtype=np.float32))
+        fg_for_enrich = (
+            human_fg
+            if human_fg is not None
+            else (
+                depth_fg_matte
+                if depth_fg_matte is not None
+                else (
+                    full_fg
+                    if full_fg is not None
+                    else (
+                        self._cached_fg
+                        if (self._cached_fg is not None and self._cached_fg.shape == (h, w))
+                        else np.zeros((h, w), dtype=np.float32)
+                    )
+                )
+            )
+        )
         target_min = max(8, int(round(14 * self.density)))
         if len(targets) < target_min:
             next_id = max([t.track_id for t in targets], default=0) + 100
@@ -883,7 +1049,7 @@ class SceneAnalyzer:
             if not hero_targets and targets:
                 hero_targets = self._pick_heroes(targets, w, h)
 
-        # 8. Build razor-sharp Hero Mask + Foreground Union Mask (Depth-fused for portraits & close-ups!)
+        # 8. Build razor-sharp Hero Mask + Foreground Union Mask (PP-HumanSeg / Depth-fused!)
         hero_mask = np.zeros((h, w), dtype=np.float32)
         fg_mask = np.zeros((h, w), dtype=np.float32)
         if need_masks:
@@ -898,15 +1064,20 @@ class SceneAnalyzer:
                 hx2 = max(t.x2 for t in hero_targets)
                 hy2 = max(t.y2 for t in hero_targets)
                 hero_area_frac = ((hx2 - hx1) * (hy2 - hy1)) / float(w * h)
+                is_human_hero = any(t.class_id == 0 for t in hero_targets)
                 if hero_targets[0].kind == "env":
-                    # Pure landscape/cityscape without living subjects: crisp architectural focal landmark cutout!
                     ix1, iy1, ix2, iy2 = hero_targets[0].int_box(w, h)
                     hero_mask[iy1:iy2, ix1:ix2] = 1.0
+                elif human_fg is not None and is_human_hero and hero_area_frac >= 0.08:
+                    # Studio-clean PP-HumanSeg portrait/body matte (works with ZERO ORT & ZERO Depth model!)
+                    if depth_fg_matte is not None:
+                        hero_mask = np.clip(human_fg * 0.65 + depth_fg_matte * 0.35, 0.0, 1.0)
+                    else:
+                        hero_mask = human_fg.copy()
+                    fg_mask = hero_mask.copy()
                 elif hero_area_frac < 0.22 and self.u2net is not None and self.u2net.available:
-                    # Crowd / small hero: crop-localized U2-Net-P for ultra-crisp isolation!
                     hero_mask = self.u2net.predict_crop(rgb, (hx1, hy1, hx2, hy2), pad_ratio=0.30)
                 elif depth_fg_matte is not None and hero_area_frac >= 0.16:
-                    # Portrait / pet / close-up: Depth Anything V2 bimodal matte never drops bright skin or hair!
                     gate = np.zeros((h, w), dtype=np.float32)
                     pad_x, pad_y = (hx2 - hx1) * 0.12, (hy2 - hy1) * 0.12
                     gx1 = max(0, int(round(hx1 - pad_x)))
@@ -929,42 +1100,28 @@ class SceneAnalyzer:
                     hero_mask = full_fg * gate
                     if (hero_mask > 0.35).sum() < 0.12 * (hx2 - hx1) * (hy2 - hy1):
                         hero_mask = full_fg.copy()
-                    # When Depth Anything V2 is absent on a close-up portrait/pet, protect against U2Net dropping bright faces/interior regions!
-                    if hero_area_frac >= 0.18:
-                        # Fill enclosed interior holes via border flood-fill + GrabCut refinement on downscaled image
-                        try:
-                            sc_g = min(1.0, 320.0 / float(max(w, h)))
-                            gw, gh = max(32, int(round(w * sc_g))), max(32, int(round(h * sc_g)))
-                            sm_bgr = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), (gw, gh), interpolation=cv2.INTER_AREA)
-                            gc_mask = np.zeros((gh, gw), dtype=np.uint8)
-                            rect = (
-                                max(1, int(round(hx1 * sc_g))),
-                                max(1, int(round(hy1 * sc_g))),
-                                max(4, min(gw - 2, int(round((hx2 - hx1) * sc_g)))),
-                                max(4, min(gh - 2, int(round((hy2 - hy1) * sc_g)))),
-                            )
-                            bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
-                            cv2.grabCut(sm_bgr, gc_mask, rect, bgd, fgd, 2, cv2.GC_INIT_WITH_RECT)
-                            gc_fg = np.where((gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 1.0, 0.0).astype(np.float32)
-                            gc_up = cv2.resize(gc_fg, (w, h), interpolation=cv2.INTER_LINEAR)
-                            if 0.08 < float(gc_up.mean()) < 0.82:
-                                hero_mask = _guided_refine(rgb, np.maximum(hero_mask, gc_up * gate))
-                                fg_mask = np.maximum(fg_mask, hero_mask)
-                        except Exception:
-                            pass
 
-                # Add clean local silhouettes for small/medium crowd detections (never for giant >22% portrait boxes!)
-                for t in targets:
-                    if t.kind == "real" and (t.area / float(w * h)) < 0.20:
-                        ix1, iy1, ix2, iy2 = t.int_box(w, h)
-                        patch = gray[iy1:iy2, ix1:ix2].astype(np.float32)
-                        if patch.size >= 64:
-                            bvals = np.concatenate([patch[0, :], patch[-1, :], patch[:, 0], patch[:, -1]])
-                            bg_v = float(np.median(bvals))
-                            diff = np.abs(patch - bg_v)
-                            p82 = max(16.0, float(np.percentile(diff, 82)))
-                            sil = np.clip((diff - p82 * 0.25) / (p82 * 0.75), 0.0, 1.0)
-                            fg_mask[iy1:iy2, ix1:ix2] = np.maximum(fg_mask[iy1:iy2, ix1:ix2], sil * 0.92)
+                # Add soft elliptical local silhouettes ONLY in multi-person crowd scenes (never on close-up portraits!)
+                real_count = sum(1 for t in targets if t.kind == "real" and t.class_id >= 0)
+                if real_count >= 5 and human_fg is None:
+                    for t in targets:
+                        if t.kind == "real" and (t.area / float(w * h)) < 0.16:
+                            ix1, iy1, ix2, iy2 = t.int_box(w, h)
+                            patch = gray[iy1:iy2, ix1:ix2].astype(np.float32)
+                            ph, pw = patch.shape
+                            if patch.size >= 64:
+                                bvals = np.concatenate([patch[0, :], patch[-1, :], patch[:, 0], patch[:, -1]])
+                                bg_v = float(np.median(bvals))
+                                diff = np.abs(patch - bg_v)
+                                p82 = max(16.0, float(np.percentile(diff, 82)))
+                                sil = np.clip((diff - p82 * 0.25) / (p82 * 0.75), 0.0, 1.0)
+                                ell = np.zeros((ph, pw), dtype=np.float32)
+                                cv2.ellipse(ell, (pw // 2, ph // 2), (max(1, int(pw * 0.48)), max(1, int(ph * 0.48))), 0, 0, 360, 1.0, -1)
+                                ell = cv2.GaussianBlur(ell, (5, 5), 0)
+                                fg_mask[iy1:iy2, ix1:ix2] = np.maximum(fg_mask[iy1:iy2, ix1:ix2], sil * ell * 0.90)
+            elif human_fg is not None:
+                hero_mask = human_fg.copy()
+                fg_mask = human_fg.copy()
             elif depth_fg_matte is not None:
                 hero_mask = depth_fg_matte.copy()
                 fg_mask = depth_fg_matte.copy()

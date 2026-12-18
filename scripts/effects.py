@@ -830,14 +830,21 @@ class VFXEngine:
         """Stark black ink figures (with blown-out white inner highlights) + directional charcoal smear trails (f063..f076)."""
         gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
         fg = np.clip(analysis.fg_mask, 0.0, 1.0)
-        # Ensure small/medium real crowd targets contribute dark silhouettes (never hard-box giant portraits!)
+        # Only inject soft elliptical crowd silhouettes in true multi-person scenes (never stamp hard squares on portraits!)
         frame_area = float(self.w * self.h)
-        for tg in analysis.targets:
-            if tg.kind == "real" and (tg.area / frame_area) < 0.20:
-                x1, y1, x2, y2 = tg.int_box(self.w, self.h)
-                patch = gray[y1:y2, x1:x2]
-                darkness = np.clip((0.55 - patch) * 2.2, 0.0, 1.0)
-                fg[y1:y2, x1:x2] = np.maximum(fg[y1:y2, x1:x2], darkness * 0.9)
+        real_cnt = sum(1 for t in analysis.targets if t.kind == "real")
+        if real_cnt >= 5:
+            for tg in analysis.targets:
+                if tg.kind == "real" and (tg.area / frame_area) < 0.16:
+                    x1, y1, x2, y2 = tg.int_box(self.w, self.h)
+                    patch = gray[y1:y2, x1:x2]
+                    ph, pw = patch.shape
+                    if ph >= 6 and pw >= 6:
+                        darkness = np.clip((0.55 - patch) * 2.2, 0.0, 1.0)
+                        ell = np.zeros((ph, pw), dtype=np.float32)
+                        cv2.ellipse(ell, (pw // 2, ph // 2), (max(1, int(pw * 0.48)), max(1, int(ph * 0.48))), 0, 0, 360, 1.0, -1)
+                        ell = cv2.GaussianBlur(ell, (5, 5), 0)
+                        fg[y1:y2, x1:x2] = np.maximum(fg[y1:y2, x1:x2], darkness * ell * 0.9)
 
         # Stark pitch-black ink body + blown-out stark white internal highlight cutouts!
         body_ink = np.clip((fg - 0.25) / 0.42, 0.0, 1.0)

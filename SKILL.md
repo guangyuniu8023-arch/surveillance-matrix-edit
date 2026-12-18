@@ -26,14 +26,14 @@ description: 将抖音爆款「当我生活在无人在意我的一座城 / REPR
 1. **确认素材与意图**：需要用户提供至少 1 张照片（JPG/PNG/WebP/BMP/TIFF）或 1 段视频（MP4/MOV/MKV/WebM/AVI/GIF）。若用户未提供素材，请先让用户上传图片或视频。
 2. **先看画面，按素材类型微调参数**：
    - **街拍 / 人群 / 城市视频或照片（与原片最贴近）**：直接默认参数即可，内置 NanoDet-Plus（80 类目标检测）+ 静态镜头时域背景差分会自动锁定画面中所有行人/车辆/目标；也可按需调整 `--density 1.2`。
-   - **单人写真 / 情侣 / 萌宠照片或视频**：脚本会自动启用 Depth Anything V2 双峰深度抠像精确提取主体（不丢亮脸与发丝），并将超大主体框智能拆分为多尺度监控焦点卡片；图片输入默认自动开启 **`--camera-motion auto`** 动态运镜与踩点转场（透视拉远、2.5D 景深视差摇摆、副歌双拍推近特写切镜、卡片瀑布弹出、RGB 色散冲击与扫描线撕裂转场，且第 1/2 轮自动变换机位视角），让单张静态照片拥有多机位 MV 般的动态层次。
+   - **单人写真 / 情侣 / 萌宠照片或视频**：人像自动启用随包 **PP-HumanSeg V2** 实时人物分割（6.6ms 精抠黑发、深色皮衣与眼睛细节，无需景深大模型也不丢脸或黑衣），萌宠与静物自动切换 **U2NetP** 显著性抠像，并将超大主体框智能拆分为多尺度监控焦点卡片；图片输入默认自动开启 **`--camera-motion auto`** 动态运镜与踩点转场（透视拉远、2.5D 景深视差摇摆、副歌双拍推近特写切镜、卡片瀑布弹出、RGB 色散冲击与扫描线撕裂转场，且第 1/2 轮自动变换机位视角），让单张静态照片拥有多机位 MV 般的动态层次。
    - **纯风景 / 建筑夜景照**：自动避开边缘误检，围绕中心视觉地标构建完整 11 重视觉特效。
    - **自定义标签与歌词字幕**：默认标签为 `REPROGRAM`（自动产生原片同款字符错位故障感），可用 `--tag-text "SYSTEM"` 自定义；使用原版配乐时**默认自动叠入原视频逐帧同步的中英斜体双语歌词**（`assets/reference_lyrics.json`，16 句完整原词，如不需要可传 `--lyrics off` 关闭，或用 `--subtitle-text` / `--subtitle-zh` / `--subtitle-file` 替换为自定义字幕）。
 3. **选择声音与时长**：
    - **图片输入**：默认输出完整原声时长 **~20.4 秒**（`assets/reference.m4a` + 同步 16 句原片双语歌词）；若只需短版预览，可显式传 `--duration 9.12`。
    - **视频输入**：默认时长规则为 **`min(原视频时长, ~20.4s)`**——原视频**不足 20s** 时严格以用户原视频长度为准（不强行循环拉长，原声自动平滑淡出）；原视频**超过 20s** 时默认自动裁切至 **~20.4s** 贴合原版配乐。如需保留用户视频原声传 `--audio original`；混音传 `--audio mix --bgm-volume 0.75`；静音传 `--audio mute`。
 4. **单命令本地离线渲染（跨平台 Windows / Linux / macOS 通用）**：
-   本 Skill 随包自带轻量检测与分割模型、编舞表、原声配乐与同步歌词（约 8.3 MB），**完全离线运行、不依赖任何外部 API、不要求 `scipy` 或 GPU**；即使环境未安装 `onnxruntime` 或未缓存景深模型，也会自动优雅降级至纯 OpenCV 算法并保证正常出片。
+   本 Skill 随包自带 3 个 Apache-2.0 轻量视觉模型（NanoDet-Plus 目标检测 + PP-HumanSeg V2 人像精抠 + U2NetP 通用前景分割）、编舞表、原声配乐与同步歌词（约 14.4 MB）。**全部 3 个 ONNX 模型均支持 OpenCV `cv2.dnn` 原生直接推理，即使端内/容器环境未安装 `onnxruntime`、未安装 `scipy` 且无 GPU / 无外网，也只需 `numpy + opencv-python-headless + pillow + ffmpeg` 即可全效果满血离线出片**（无需下载 99 MB 景深大模型，无模型时亦内置 3D 浮雕景深算法）。
    （在当前本地 Windows 开发工作区也可用 `.\.venv-3d\Scripts\python.exe` 运行。）
 
 ```text
@@ -73,7 +73,7 @@ python .agents/skills/surveillance-matrix-edit/scripts/render.py --input "photo.
 | `--density` | `1.0` | 监控追踪框与拓扑节点密度倍率（`0.4~2.0`） |
 | `--tag-text` | `REPROGRAM` | 追踪框顶部黑底故障标签基础文本 |
 | `--intensity` | `full` | 闪切强度：`full`（100% 复刻原片黑场高频闪切）或 `soft`（更柔和的暗场过渡） |
-| `--detector` | `auto` | 视觉检测引擎：`auto`（内置 NanoDet + U2NetP + Depth Anything V2 本地 ONNX）或 `cv`（纯 OpenCV 零模型回退） |
+| `--detector` | `auto` | 视觉检测引擎：`auto`（内置 NanoDet + PP-HumanSeg V2 + U2NetP，优先 `onnxruntime`、无 `onnxruntime` 时自动无缝使用 OpenCV `cv2.dnn` 推理）或 `cv`（纯传统 OpenCV 算法） |
 | `--hero-box` | 空 | 可选手动锁定核心主体归一化坐标 `x1,y1,x2,y2`（如 `0.38,0.32,0.62,0.72`） |
 | `--audio` | `reference` | 音频模式：`reference`（原版 BGM）、`original`（原视频声音）、`mix`（混音）、`mute`（静音） |
 | `--soundtrack` | 空 | 自定义外部音频或视频作为配乐 |
@@ -101,5 +101,6 @@ python .agents/skills/surveillance-matrix-edit/scripts/render.py --input "photo.
 - `assets/choreography.json`：从抖音参考视频 `7709127084643224847` 逐帧解析的 240 帧（8.00s @ 30fps）节拍模式表。
 - `assets/reference.m4a`：从同一参考视频无损流复制提取的 20.43 秒 AAC 原声配乐。
 - `assets/reference_lyrics.json`：从参考视频逐帧精确提取的 16 句原版中英双语同步歌词时间轴（0.40s–20.43s）。
-- `assets/nanodet.onnx`（Apache-2.0，3.8 MB）：OpenCV Model Zoo NanoDet-Plus 80 类轻量目标检测模型。
-- `assets/u2netp.onnx`（Apache-2.0，4.5 MB）：轻量显著性前景分割模型（自动联动本地缓存的 `depth-anything-v2-small.onnx` 实现双峰景深抠像，且全链路均提供纯 OpenCV 无模型回退）。
+- `assets/nanodet.onnx`（Apache-2.0，3.8 MB）：OpenCV Model Zoo NanoDet-Plus 80 类轻量目标检测模型（`onnxruntime` / `cv2.dnn` 双引擎原生推理）。
+- `assets/pphumanseg.onnx`（Apache-2.0，6.1 MB）：OpenCV Model Zoo PP-HumanSeg V2 轻量人像分割模型（专门解决暗场夜景人像不丢黑衣/黑发/五官的问题，`onnxruntime` / `cv2.dnn` 双引擎原生推理）。
+- `assets/u2netp.onnx`（Apache-2.0，4.5 MB）：轻量显著性前景分割模型（萌宠/静物/多目标通用抠像，`onnxruntime` / `cv2.dnn` 双引擎原生推理，并支持与本地可选 `depth-anything-v2-small.onnx` 或内置 3D 浮雕景深无缝协同）。
